@@ -1200,10 +1200,10 @@ class DatabaseService {
   }
 
 
-  private async getScopedData<T>(baseKey: string, fallback: T): Promise<T> {
+  private async getScopedData<T>(baseKey: string, fallback: T, targetClassId?: string): Promise<T> {
     if (!this.isBrowser()) return fallback;
-    const scopedKey = this.getScopedKey(baseKey);
-    const activeClassId = this.getActiveClassId();
+    const activeClassId = targetClassId || this.getActiveClassId();
+    const scopedKey = this.getScopedKey(baseKey, activeClassId);
 
     try {
       let stored: T | undefined = undefined;
@@ -1230,13 +1230,13 @@ class DatabaseService {
           // Fallback to localStorage
         }
         if (legacyStored !== undefined && legacyStored !== null) {
-          await this.setScopedData(baseKey, legacyStored);
+          await this.setScopedData(baseKey, legacyStored, false, activeClassId);
           return legacyStored;
         }
         const legacyLocal = localStorage.getItem(baseKey);
         if (legacyLocal !== null) {
           const parsed = JSON.parse(legacyLocal);
-          await this.setScopedData(baseKey, parsed);
+          await this.setScopedData(baseKey, parsed, false, activeClassId);
           return parsed;
         }
       }
@@ -1246,14 +1246,14 @@ class DatabaseService {
         try {
           const cloudSection = await cloudSync.getClassSection<T>(activeClassId, baseKey);
           if (cloudSection !== null && cloudSection !== undefined) {
-            await this.setScopedData(baseKey, cloudSection, false);
+            await this.setScopedData(baseKey, cloudSection, false, activeClassId);
             return cloudSection;
           }
         } catch { }
       }
 
       // Non-default class or empty fallback
-      await this.setScopedData(baseKey, fallback);
+      await this.setScopedData(baseKey, fallback, false, activeClassId);
       return fallback;
     } catch (e) {
       console.warn(`Error fetching scoped data for ${scopedKey}:`, e);
@@ -1266,7 +1266,7 @@ class DatabaseService {
    */
   async syncClassWithCloud(classId = this.getActiveClassId()): Promise<{ synced: boolean; count: number }> {
     if (!cloudSync.isConfigured()) return { synced: false, count: 0 };
-    await cloudSync.ensureInitialized();
+    if (!(await cloudSync.ensureInitialized())) return { synced: false, count: 0 };
 
     const sectionMappings: Array<{ canonical: string; storageKey: string }> = [
       { canonical: 'students', storageKey: STORAGE_KEYS.STUDENTS },
@@ -1296,30 +1296,27 @@ class DatabaseService {
     ];
 
     let count = 0;
-    let studentsFoundInCloud = false;
+    let allReadsSucceeded = true;
 
     for (const item of sectionMappings) {
       try {
-        // Try canonical key first (e.g. 'attendance'), then fallback to storage key (e.g. 'pss_attendance_v2')
-        let cloudData = await cloudSync.getClassSection(classId, item.canonical);
-        if (cloudData === null || cloudData === undefined) {
-          cloudData = await cloudSync.getClassSection(classId, item.storageKey);
-        }
+        // Reads the canonical section (e.g. 'attendance'), falling back to the legacy key (e.g. 'pss_attendance_v2')
+        const { ok, data: cloudData } = await cloudSync.readClassSection(classId, item.storageKey);
+        if (!ok) allReadsSucceeded = false;
 
         if (cloudData !== null && cloudData !== undefined) {
-          if (item.canonical === 'students' && Array.isArray(cloudData) && cloudData.length > 0) {
-            studentsFoundInCloud = true;
-          }
-          await this.setScopedData(item.storageKey, cloudData, false);
+          await this.setScopedData(item.storageKey, cloudData, false, classId);
           count++;
         }
       } catch (err) {
+        allReadsSucceeded = false;
         console.warn(`Error pulling cloud section ${item.canonical}:`, err);
       }
     }
 
-    // Auto-seed: If students do NOT exist in the cloud yet, automatically upload local class data to Firestore!
-    if (!studentsFoundInCloud && count === 0) {
+    // Auto-seed only when the cloud is confirmed empty for this class. A failed read must never
+    // trigger this, or local data would overwrite what is already in the cloud.
+    if (allReadsSucceeded && count === 0) {
       try {
         const localSnapshot = await this.exportLocalClassSnapshot(classId);
         if (
@@ -1508,9 +1505,10 @@ class DatabaseService {
     await this.setScopedData(targetKey, data, false);
   }
 
-  private async setScopedData<T>(baseKey: string, data: T, broadcast = true): Promise<void> {
+  private async setScopedData<T>(baseKey: string, data: T, broadcast = true, targetClassId?: string): Promise<void> {
     if (!this.isBrowser()) return;
-    const scopedKey = this.getScopedKey(baseKey);
+    const cid = targetClassId || this.getActiveClassId();
+    const scopedKey = this.getScopedKey(baseKey, cid);
     let finalData = data;
     if (baseKey === STORAGE_KEYS.CUSTOM_EVENTS && Array.isArray(data)) {
       finalData = (data as any[]).map((e) => ({
@@ -1526,12 +1524,12 @@ class DatabaseService {
       }
       localStorage.setItem(scopedKey, JSON.stringify(finalData));
 
-      // Real-time broadcast to all other servants in the same class
+      // Real-time broadcast to all other servants in the same class and Firebase Cloud
       if (broadcast) {
         const syncType = BASE_KEY_TO_SYNC_TYPE[baseKey];
         if (syncType) {
           syncService.publish({
-            classId: this.getActiveClassId(),
+            classId: cid,
             type: syncType,
             data: finalData,
             senderUsername: this.currentServantUsername,
@@ -2886,91 +2884,28 @@ class DatabaseService {
 
   // 1. Settings (Hide Scores, Enable Shop)
   async getBoyPortalSettings(classId?: string): Promise<BoyPortalSettings> {
-    if (!this.isBrowser()) return DEFAULT_BOY_PORTAL_SETTINGS;
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.BOY_PORTAL_SETTINGS, classId);
-      let stored: BoyPortalSettings | undefined = undefined;
-      try {
-        stored = await get<BoyPortalSettings>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && typeof stored.hideScores === 'boolean') {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      await this.saveBoyPortalSettings(DEFAULT_BOY_PORTAL_SETTINGS, classId, false);
-      return DEFAULT_BOY_PORTAL_SETTINGS;
-    } catch {
-      return DEFAULT_BOY_PORTAL_SETTINGS;
-    }
+    return await this.getScopedData<BoyPortalSettings>(
+      STORAGE_KEYS.BOY_PORTAL_SETTINGS,
+      DEFAULT_BOY_PORTAL_SETTINGS,
+      classId
+    );
   }
 
   async saveBoyPortalSettings(settings: BoyPortalSettings, classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.BOY_PORTAL_SETTINGS, classId);
-    try {
-      await set(key, settings);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(settings));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'BOY_PORTAL_SETTINGS_UPDATED',
-        data: settings,
-        description: 'Updated Boys Portal configuration (scores / shop visibility)',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.BOY_PORTAL_SETTINGS, settings, broadcast, classId);
   }
 
   // 2. Announcements
   async getAnnouncements(classId?: string): Promise<Announcement[]> {
-    if (!this.isBrowser()) return INITIAL_ANNOUNCEMENTS;
-    await this.ensureSeedDataSynced(classId);
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.ANNOUNCEMENTS, classId);
-      let stored: Announcement[] | undefined = undefined;
-      try {
-        stored = await get<Announcement[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored)) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      await this.saveAllAnnouncements(INITIAL_ANNOUNCEMENTS, classId, false);
-      return INITIAL_ANNOUNCEMENTS;
-    } catch {
-      return INITIAL_ANNOUNCEMENTS;
-    }
+    return await this.getScopedData<Announcement[]>(
+      STORAGE_KEYS.ANNOUNCEMENTS,
+      INITIAL_ANNOUNCEMENTS,
+      classId
+    );
   }
 
   async saveAllAnnouncements(announcements: Announcement[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.ANNOUNCEMENTS, classId);
-    try {
-      await set(key, announcements);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(announcements));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'ANNOUNCEMENTS_UPDATED',
-        data: announcements,
-        description: 'Updated Boys announcements',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.ANNOUNCEMENTS, announcements, broadcast, classId);
   }
 
   async saveAnnouncement(announcement: Announcement, classId?: string): Promise<void> {
@@ -2994,47 +2929,15 @@ class DatabaseService {
 
   // 3. Shop Items & Orders
   async getShopItems(classId?: string): Promise<ShopItem[]> {
-    if (!this.isBrowser()) return INITIAL_SHOP_ITEMS;
-    await this.ensureSeedDataSynced(classId);
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.SHOP_ITEMS, classId);
-      let stored: ShopItem[] | undefined = undefined;
-      try {
-        stored = await get<ShopItem[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored)) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      await this.saveAllShopItems(INITIAL_SHOP_ITEMS, classId, false);
-      return INITIAL_SHOP_ITEMS;
-    } catch {
-      return INITIAL_SHOP_ITEMS;
-    }
+    return await this.getScopedData<ShopItem[]>(
+      STORAGE_KEYS.SHOP_ITEMS,
+      INITIAL_SHOP_ITEMS,
+      classId
+    );
   }
 
   async saveAllShopItems(items: ShopItem[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.SHOP_ITEMS, classId);
-    try {
-      await set(key, items);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(items));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'SHOP_ITEMS_UPDATED',
-        data: items,
-        description: 'Updated Shop items inventory',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.SHOP_ITEMS, items, broadcast, classId);
   }
 
   async saveShopItem(item: ShopItem, classId?: string): Promise<void> {
@@ -3057,45 +2960,15 @@ class DatabaseService {
   }
 
   async getShopOrders(classId?: string): Promise<ShopOrder[]> {
-    if (!this.isBrowser()) return [];
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.SHOP_ORDERS, classId);
-      let stored: ShopOrder[] | undefined = undefined;
-      try {
-        stored = await get<ShopOrder[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored)) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      return [];
-    } catch {
-      return [];
-    }
+    return await this.getScopedData<ShopOrder[]>(
+      STORAGE_KEYS.SHOP_ORDERS,
+      [],
+      classId
+    );
   }
 
   async saveAllShopOrders(orders: ShopOrder[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.SHOP_ORDERS, classId);
-    try {
-      await set(key, orders);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(orders));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'SHOP_ORDERS_UPDATED',
-        data: orders,
-        description: 'Updated Shop orders queue',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.SHOP_ORDERS, orders, broadcast, classId);
   }
 
   async createShopOrder(order: ShopOrder, classId?: string): Promise<void> {
@@ -3136,47 +3009,15 @@ class DatabaseService {
 
   // 4. Mazamer Database & Requests
   async getMazamer(classId?: string): Promise<MazmourDefinition[]> {
-    if (!this.isBrowser()) return INITIAL_MAZAMER;
-    await this.ensureSeedDataSynced(classId);
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.MAZAMER_DB, classId);
-      let stored: MazmourDefinition[] | undefined = undefined;
-      try {
-        stored = await get<MazmourDefinition[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored) && stored.length > 0) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      await this.saveAllMazamer(INITIAL_MAZAMER, classId, false);
-      return INITIAL_MAZAMER;
-    } catch {
-      return INITIAL_MAZAMER;
-    }
+    return await this.getScopedData<MazmourDefinition[]>(
+      STORAGE_KEYS.MAZAMER_DB,
+      INITIAL_MAZAMER,
+      classId
+    );
   }
 
   async saveAllMazamer(mazamer: MazmourDefinition[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.MAZAMER_DB, classId);
-    try {
-      await set(key, mazamer);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(mazamer));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'MAZAMER_DB_UPDATED',
-        data: mazamer,
-        description: 'Updated Mazamer Database',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.MAZAMER_DB, mazamer, broadcast, classId);
   }
 
   async saveMazmour(mazmour: MazmourDefinition, classId?: string): Promise<void> {
@@ -3199,45 +3040,15 @@ class DatabaseService {
   }
 
   async getMazmourRequests(classId?: string): Promise<MazmourRequest[]> {
-    if (!this.isBrowser()) return [];
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.MAZAMER_REQUESTS, classId);
-      let stored: MazmourRequest[] | undefined = undefined;
-      try {
-        stored = await get<MazmourRequest[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored)) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      return [];
-    } catch {
-      return [];
-    }
+    return await this.getScopedData<MazmourRequest[]>(
+      STORAGE_KEYS.MAZAMER_REQUESTS,
+      [],
+      classId
+    );
   }
 
   async saveAllMazmourRequests(requests: MazmourRequest[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.MAZAMER_REQUESTS, classId);
-    try {
-      await set(key, requests);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(requests));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'MAZAMER_REQUESTS_UPDATED',
-        data: requests,
-        description: 'Updated Mazmour Requests',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.MAZAMER_REQUESTS, requests, broadcast, classId);
   }
 
   async saveMazmourRequest(req: MazmourRequest, classId?: string): Promise<void> {
@@ -3261,47 +3072,15 @@ class DatabaseService {
 
   // 5. Boy Challenges
   async getBoyChallenges(classId?: string): Promise<BoyChallenge[]> {
-    if (!this.isBrowser()) return INITIAL_CHALLENGES;
-    await this.ensureSeedDataSynced(classId);
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.BOY_CHALLENGES, classId);
-      let stored: BoyChallenge[] | undefined = undefined;
-      try {
-        stored = await get<BoyChallenge[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored) && stored.length > 0) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      await this.saveAllBoyChallenges(INITIAL_CHALLENGES, classId, false);
-      return INITIAL_CHALLENGES;
-    } catch {
-      return INITIAL_CHALLENGES;
-    }
+    return await this.getScopedData<BoyChallenge[]>(
+      STORAGE_KEYS.BOY_CHALLENGES,
+      INITIAL_CHALLENGES,
+      classId
+    );
   }
 
   async saveAllBoyChallenges(challenges: BoyChallenge[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.BOY_CHALLENGES, classId);
-    try {
-      await set(key, challenges);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(challenges));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'BOY_CHALLENGES_UPDATED',
-        data: challenges,
-        description: 'Updated Boy Challenges',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.BOY_CHALLENGES, challenges, broadcast, classId);
   }
 
   async saveBoyChallenge(challenge: BoyChallenge, classId?: string): Promise<void> {
@@ -3325,47 +3104,15 @@ class DatabaseService {
 
   // 6. Boy Quizzes / Mosab2at
   async getBoyQuizzes(classId?: string): Promise<BoyQuiz[]> {
-    if (!this.isBrowser()) return INITIAL_QUIZZES;
-    await this.ensureSeedDataSynced(classId);
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.BOY_QUIZZES, classId);
-      let stored: BoyQuiz[] | undefined = undefined;
-      try {
-        stored = await get<BoyQuiz[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored) && stored.length > 0) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      await this.saveAllBoyQuizzes(INITIAL_QUIZZES, classId, false);
-      return INITIAL_QUIZZES;
-    } catch {
-      return INITIAL_QUIZZES;
-    }
+    return await this.getScopedData<BoyQuiz[]>(
+      STORAGE_KEYS.BOY_QUIZZES,
+      INITIAL_QUIZZES,
+      classId
+    );
   }
 
   async saveAllBoyQuizzes(quizzes: BoyQuiz[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.BOY_QUIZZES, classId);
-    try {
-      await set(key, quizzes);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(quizzes));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'BOY_QUIZZES_UPDATED',
-        data: quizzes,
-        description: 'Updated Boy Quizzes',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.BOY_QUIZZES, quizzes, broadcast, classId);
   }
 
   async saveBoyQuiz(quiz: BoyQuiz, classId?: string): Promise<void> {
@@ -3389,45 +3136,15 @@ class DatabaseService {
 
   // 7. Boy Questions (Ask Servant)
   async getBoyQuestions(classId?: string): Promise<BoyQuestion[]> {
-    if (!this.isBrowser()) return [];
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.BOY_QUESTIONS, classId);
-      let stored: BoyQuestion[] | undefined = undefined;
-      try {
-        stored = await get<BoyQuestion[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored)) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      return [];
-    } catch {
-      return [];
-    }
+    return await this.getScopedData<BoyQuestion[]>(
+      STORAGE_KEYS.BOY_QUESTIONS,
+      [],
+      classId
+    );
   }
 
   async saveAllBoyQuestions(questions: BoyQuestion[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.BOY_QUESTIONS, classId);
-    try {
-      await set(key, questions);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(questions));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'BOY_QUESTIONS_UPDATED',
-        data: questions,
-        description: 'Updated Boy Questions',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.BOY_QUESTIONS, questions, broadcast, classId);
   }
 
   async saveBoyQuestion(question: BoyQuestion, classId?: string): Promise<void> {
@@ -3451,45 +3168,15 @@ class DatabaseService {
 
   // 8. Student Badges
   async getStudentBadges(classId?: string): Promise<StudentBadge[]> {
-    if (!this.isBrowser()) return [];
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.STUDENT_BADGES, classId);
-      let stored: StudentBadge[] | undefined = undefined;
-      try {
-        stored = await get<StudentBadge[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      if (stored && Array.isArray(stored)) {
-        return stored;
-      }
-      const local = localStorage.getItem(key);
-      if (local) {
-        return JSON.parse(local);
-      }
-      return [];
-    } catch {
-      return [];
-    }
+    return await this.getScopedData<StudentBadge[]>(
+      STORAGE_KEYS.STUDENT_BADGES,
+      [],
+      classId
+    );
   }
 
   async saveAllStudentBadges(badges: StudentBadge[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.STUDENT_BADGES, classId);
-    try {
-      await set(key, badges);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(badges));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'STUDENT_BADGES_UPDATED',
-        data: badges,
-        description: 'Awarded Student Badge',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.STUDENT_BADGES, badges, broadcast, classId);
   }
 
   async awardStudentBadge(badge: StudentBadge, classId?: string): Promise<void> {
@@ -3506,49 +3193,17 @@ class DatabaseService {
 
   // 9. Boy Notifications
   async getBoyNotifications(studentId?: string, classId?: string): Promise<BoyNotification[]> {
-    if (!this.isBrowser()) return [];
-    try {
-      const key = this.getScopedKey(STORAGE_KEYS.BOY_NOTIFICATIONS, classId);
-      let stored: BoyNotification[] | undefined = undefined;
-      try {
-        stored = await get<BoyNotification[]>(key);
-      } catch {
-        // IDB fallback
-      }
-      let allNotifs: BoyNotification[] = [];
-      if (stored && Array.isArray(stored)) {
-        allNotifs = stored;
-      } else {
-        const local = localStorage.getItem(key);
-        if (local) {
-          allNotifs = JSON.parse(local);
-        }
-      }
-
-      if (!studentId) return allNotifs;
-      return allNotifs.filter((n) => !n.studentId || n.studentId === studentId);
-    } catch {
-      return [];
-    }
+    const allNotifs = await this.getScopedData<BoyNotification[]>(
+      STORAGE_KEYS.BOY_NOTIFICATIONS,
+      [],
+      classId
+    );
+    if (!studentId) return allNotifs;
+    return allNotifs.filter((n) => !n.studentId || n.studentId === studentId);
   }
 
   async saveAllBoyNotifications(notifs: BoyNotification[], classId?: string, broadcast = true): Promise<void> {
-    if (!this.isBrowser()) return;
-    const key = this.getScopedKey(STORAGE_KEYS.BOY_NOTIFICATIONS, classId);
-    try {
-      await set(key, notifs);
-    } catch {
-      // safe fallback
-    }
-    localStorage.setItem(key, JSON.stringify(notifs));
-    if (broadcast) {
-      syncService.publish({
-        classId: classId || this.getActiveClassId(),
-        type: 'BOY_NOTIFICATIONS_UPDATED',
-        data: notifs,
-        description: 'Updated Boy Notifications',
-      });
-    }
+    await this.setScopedData(STORAGE_KEYS.BOY_NOTIFICATIONS, notifs, broadcast, classId);
   }
 
   async addBoyNotification(notif: BoyNotification, classId?: string): Promise<void> {
@@ -3564,9 +3219,9 @@ class DatabaseService {
   }
 
   /**
-   * Automatically synchronizes pre-setted system seeders (announcements, mazamer, challenges, quizzes, shop)
-   * with the latest codebase updates, ensuring that pushes to Vercel instantly reflect code seed edits
-   * without losing student completions, custom challenges, or servant announcements.
+   * Synchronizes pre-setted system seeders with the current database on demand,
+   * adding any missing seeders without overwriting custom user-created items,
+   * servant edits, or student progress.
    */
   async ensureSeedDataSynced(classId?: string, force = false): Promise<boolean> {
     if (!this.isBrowser()) return false;
@@ -3578,95 +3233,75 @@ class DatabaseService {
     }
 
     try {
-      const readKey = async <T>(baseKey: string, fallback: T): Promise<T> => {
-        const key = this.getScopedKey(baseKey, cid);
-        try {
-          const stored = await get<T>(key);
-          if (stored !== undefined && stored !== null && Array.isArray(stored) && stored.length > 0) {
-            return stored;
-          }
-          const local = localStorage.getItem(key);
-          if (local !== null) {
-            const parsed = JSON.parse(local);
-            if (Array.isArray(parsed) && parsed.length > 0) return parsed as T;
-          }
-        } catch { }
-        return fallback;
-      };
-
-      // 1. Announcements: update system announcements (matching INITIAL_ANNOUNCEMENTS IDs or 'ann-') and keep custom ones
-      const currentAnnouncements = await readKey<Announcement[]>(STORAGE_KEYS.ANNOUNCEMENTS, []);
-      const customAnnouncements = currentAnnouncements.filter(
-        (a) => !INITIAL_ANNOUNCEMENTS.some((ia) => ia.id === a.id) && !a.id.startsWith('ann-')
-      );
-      const mergedAnnouncements = [...INITIAL_ANNOUNCEMENTS, ...customAnnouncements];
-      await this.saveAllAnnouncements(mergedAnnouncements, cid, false);
-
-      // 2. Mazamer: merge INITIAL_MAZAMER definitions with custom mazamer
-      const currentMazamer = await readKey<MazmourDefinition[]>(STORAGE_KEYS.MAZAMER_DB, []);
-      const customMazamer = currentMazamer.filter(
-        (m) => !INITIAL_MAZAMER.some((im) => im.id === m.id || im.number === m.number)
-      );
-      const mergedMazamer = [...INITIAL_MAZAMER, ...customMazamer];
-      await this.saveAllMazamer(mergedMazamer, cid, false);
-
-      // 3. Shop Items: update INITIAL_SHOP_ITEMS while preserving custom stock/state and custom items
-      const currentShopItems = await readKey<ShopItem[]>(STORAGE_KEYS.SHOP_ITEMS, []);
-      const shopMap = new Map(currentShopItems.map((i) => [i.id, i]));
-      const updatedSystemShop = INITIAL_SHOP_ITEMS.map((initItem) => {
-        const existing = shopMap.get(initItem.id);
-        if (existing) {
-          return {
-            ...initItem,
-            stock: typeof existing.stock === 'number' ? existing.stock : initItem.stock,
-            isEnabled: typeof existing.isEnabled === 'boolean' ? existing.isEnabled : initItem.isEnabled,
-          };
+      // 1. Announcements: keep all existing, add any missing INITIAL_ANNOUNCEMENTS
+      const currentAnnouncements = await this.getAnnouncements(cid);
+      const annMap = new Map(currentAnnouncements.map((a) => [a.id, a]));
+      let annChanged = false;
+      for (const init of INITIAL_ANNOUNCEMENTS) {
+        if (!annMap.has(init.id)) {
+          currentAnnouncements.push(init);
+          annChanged = true;
         }
-        return initItem;
-      });
-      const customShopItems = currentShopItems.filter(
-        (i) => !INITIAL_SHOP_ITEMS.some((si) => si.id === i.id)
-      );
-      await this.saveAllShopItems([...updatedSystemShop, ...customShopItems], cid, false);
+      }
+      if (annChanged) {
+        await this.saveAllAnnouncements(currentAnnouncements, cid, true);
+      }
 
-      // 4. Boy Challenges: update definitions while preserving completedStudentIds & pendingStudentIds
-      const currentChallenges = await readKey<BoyChallenge[]>(STORAGE_KEYS.BOY_CHALLENGES, []);
+      // 2. Mazamer: keep all existing, add any missing INITIAL_MAZAMER
+      const currentMazamer = await this.getMazamer(cid);
+      const mazMap = new Map(currentMazamer.map((m) => [m.id, m]));
+      let mazChanged = false;
+      for (const init of INITIAL_MAZAMER) {
+        if (!mazMap.has(init.id) && !currentMazamer.some((m) => m.number === init.number)) {
+          currentMazamer.push(init);
+          mazChanged = true;
+        }
+      }
+      if (mazChanged) {
+        await this.saveAllMazamer(currentMazamer, cid, true);
+      }
+
+      // 3. Shop Items: keep all existing, add any missing INITIAL_SHOP_ITEMS
+      const currentShop = await this.getShopItems(cid);
+      const shopMap = new Map(currentShop.map((s) => [s.id, s]));
+      let shopChanged = false;
+      for (const init of INITIAL_SHOP_ITEMS) {
+        if (!shopMap.has(init.id)) {
+          currentShop.push(init);
+          shopChanged = true;
+        }
+      }
+      if (shopChanged) {
+        await this.saveAllShopItems(currentShop, cid, true);
+      }
+
+      // 4. Boy Challenges: keep all existing, add any missing INITIAL_CHALLENGES
+      const currentChallenges = await this.getBoyChallenges(cid);
       const chalMap = new Map(currentChallenges.map((c) => [c.id, c]));
-      const updatedSystemChallenges = INITIAL_CHALLENGES.map((initChal) => {
-        const existing = chalMap.get(initChal.id);
-        if (existing) {
-          return {
-            ...initChal,
-            completedStudentIds: Array.isArray(existing.completedStudentIds) ? existing.completedStudentIds : [],
-            pendingStudentIds: Array.isArray(existing.pendingStudentIds) ? existing.pendingStudentIds : [],
-            isActive: typeof existing.isActive === 'boolean' ? existing.isActive : initChal.isActive,
-          };
+      let chalChanged = false;
+      for (const init of INITIAL_CHALLENGES) {
+        if (!chalMap.has(init.id)) {
+          currentChallenges.push(init);
+          chalChanged = true;
         }
-        return initChal;
-      });
-      const customChallenges = currentChallenges.filter(
-        (c) => !INITIAL_CHALLENGES.some((ic) => ic.id === c.id)
-      );
-      await this.saveAllBoyChallenges([...updatedSystemChallenges, ...customChallenges], cid, false);
+      }
+      if (chalChanged) {
+        await this.saveAllBoyChallenges(currentChallenges, cid, true);
+      }
 
-      // 5. Boy Quizzes: update quiz questions while strictly preserving completedStudentIds
-      const currentQuizzes = await readKey<BoyQuiz[]>(STORAGE_KEYS.BOY_QUIZZES, []);
+      // 5. Boy Quizzes: keep all existing, add any missing INITIAL_QUIZZES
+      const currentQuizzes = await this.getBoyQuizzes(cid);
       const quizMap = new Map(currentQuizzes.map((q) => [q.id, q]));
-      const updatedSystemQuizzes = INITIAL_QUIZZES.map((initQuiz) => {
-        const existing = quizMap.get(initQuiz.id);
-        if (existing) {
-          return {
-            ...initQuiz,
-            completedStudentIds: Array.isArray(existing.completedStudentIds) ? existing.completedStudentIds : [],
-            isActive: typeof existing.isActive === 'boolean' ? existing.isActive : initQuiz.isActive,
-          };
+      let quizChanged = false;
+      for (const init of INITIAL_QUIZZES) {
+        if (!quizMap.has(init.id)) {
+          currentQuizzes.push(init);
+          quizChanged = true;
         }
-        return initQuiz;
-      });
-      const customQuizzes = currentQuizzes.filter(
-        (q) => !INITIAL_QUIZZES.some((iq) => iq.id === q.id)
-      );
-      await this.saveAllBoyQuizzes([...updatedSystemQuizzes, ...customQuizzes], cid, false);
+      }
+      if (quizChanged) {
+        await this.saveAllBoyQuizzes(currentQuizzes, cid, true);
+      }
 
       localStorage.setItem(versionKey, CURRENT_SYSTEM_SEED_VERSION);
       return true;

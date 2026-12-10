@@ -44,6 +44,28 @@ export const CANONICAL_SECTION_MAP: Record<string, string> = {
   auditLogs: 'auditLogs',
   pss_timer: 'timer',
   timer: 'timer',
+  pss_announcements_v1: 'announcements',
+  announcements: 'announcements',
+  pss_shop_items_v1: 'shopItems',
+  shopItems: 'shopItems',
+  pss_shop_orders_v1: 'shopOrders',
+  shopOrders: 'shopOrders',
+  pss_mazamer_db_v1: 'mazamer',
+  mazamer: 'mazamer',
+  pss_mazamer_requests_v1: 'mazmourRequests',
+  mazmourRequests: 'mazmourRequests',
+  pss_boy_challenges_v1: 'challenges',
+  challenges: 'challenges',
+  pss_boy_quizzes_v1: 'quizzes',
+  quizzes: 'quizzes',
+  pss_boy_questions_v1: 'boyQuestions',
+  boyQuestions: 'boyQuestions',
+  pss_student_badges_v1: 'studentBadges',
+  studentBadges: 'studentBadges',
+  pss_boy_notifications_v1: 'boyNotifications',
+  boyNotifications: 'boyNotifications',
+  pss_boy_portal_settings_v1: 'boyPortalSettings',
+  boyPortalSettings: 'boyPortalSettings',
 };
 
 export function normalizeSectionKey(key: string): string {
@@ -64,6 +86,16 @@ export const ARRAY_SECTIONS = new Set([
   'auditLogs',
   'classes',
   'users',
+  'announcements',
+  'shopItems',
+  'shopOrders',
+  'mazamer',
+  'mazmourRequests',
+  'challenges',
+  'quizzes',
+  'boyQuestions',
+  'studentBadges',
+  'boyNotifications',
 ]);
 
 export function sanitizeSectionData<T = unknown>(sectionKey: string, rawData: unknown): T {
@@ -105,7 +137,7 @@ class FirebaseService {
   private statusListeners = new Set<StatusListener>();
   private activeSubscriptions = new Map<string, () => void>();
   private globalSubscriptions = new Map<string, () => void>();
-  private isInitializing = false;
+  private initPromise: Promise<{ success: boolean; message: string; backend: CloudBackendType }> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private currentServantName = 'Servant';
   private currentUsername = 'servant';
@@ -295,6 +327,7 @@ class FirebaseService {
     });
     this.globalSubscriptions.clear();
 
+    this.initPromise = null;
     this.app = null;
     this.firestoreDb = null;
     this.rtdbInstance = null;
@@ -336,11 +369,22 @@ class FirebaseService {
       return { success: true, message: `Connected to Firebase (${this.backendType})`, backend: this.backendType };
     }
 
-    if (this.isInitializing) {
-      return { success: true, message: 'Connecting...', backend: this.backendType };
-    }
+    // Callers arriving mid-connection wait for the real result. Reporting "not connected yet"
+    // would make startup code believe the cloud is empty and overwrite it with local data.
+    if (this.initPromise) return this.initPromise;
 
-    this.isInitializing = true;
+    const attempt = this.connect(this.config);
+    this.initPromise = attempt;
+    try {
+      return await attempt;
+    } finally {
+      if (this.initPromise === attempt) this.initPromise = null;
+    }
+  }
+
+  private async connect(
+    config: FirebaseConfig
+  ): Promise<{ success: boolean; message: string; backend: CloudBackendType }> {
     this.updateStatus('connecting', 'Connecting to Google Firebase Cloud...');
 
     try {
@@ -348,12 +392,12 @@ class FirebaseService {
       // @ts-ignore
       const firebaseApp = await import(/* @vite-ignore */ 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js');
 
-      const appName = `pss_${this.config.projectId}`;
+      const appName = `pss_${config.projectId}`;
       let app;
       try {
         app = firebaseApp.getApp(appName);
       } catch {
-        app = firebaseApp.initializeApp(this.config, appName);
+        app = firebaseApp.initializeApp(config, appName);
       }
       this.app = app;
 
@@ -361,11 +405,11 @@ class FirebaseService {
       let firestoreError: any = null;
 
       // Strategy 1: Prioritize Realtime Database if databaseURL is configured
-      if (this.config.databaseURL) {
+      if (config.databaseURL) {
         try {
           // @ts-ignore
           const rtdb = await import(/* @vite-ignore */ 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js');
-          const db = rtdb.getDatabase(app, this.config.databaseURL);
+          const db = rtdb.getDatabase(app, config.databaseURL);
           this.rtdbInstance = db;
 
           // Probe RTDB (tests network + security rules)
@@ -373,7 +417,6 @@ class FirebaseService {
           await rtdb.get(pingRef);
 
           this.backendType = 'rtdb';
-          this.isInitializing = false;
           this.lastSyncTime = Date.now();
           if (this.retryTimer) {
             clearTimeout(this.retryTimer);
@@ -399,7 +442,6 @@ class FirebaseService {
         await firestore.getDoc(probeDoc);
 
         this.backendType = 'firestore';
-        this.isInitializing = false;
         this.lastSyncTime = Date.now();
         if (this.retryTimer) {
           clearTimeout(this.retryTimer);
@@ -413,8 +455,7 @@ class FirebaseService {
       }
 
       // If we got here, neither database is accessible
-      this.isInitializing = false;
-      const projectId = this.config.projectId;
+      const projectId = config.projectId;
 
       const isRtdbPermissionDenied =
         Boolean(rtdbError?.message && (
@@ -425,8 +466,8 @@ class FirebaseService {
 
       // Extract RTDB database name (e.g. pope-saweros-system-default-rtdb)
       let rtdbName = `${projectId}-default-rtdb`;
-      if (this.config.databaseURL) {
-        const match = this.config.databaseURL.match(/https:\/\/([^.]+)\./);
+      if (config.databaseURL) {
+        const match = config.databaseURL.match(/https:\/\/([^.]+)\./);
         if (match && match[1]) rtdbName = match[1];
       }
 
@@ -451,7 +492,6 @@ class FirebaseService {
       return { success: false, message: userFriendlyMessage, backend: 'none' };
     } catch (err: any) {
       console.warn('Firebase initialization error:', err);
-      this.isInitializing = false;
       const errMsg = err?.message || 'Failed to initialize Firebase.';
       this.updateStatus('error', errMsg, errMsg);
       this.scheduleAutoRetry();
@@ -528,57 +568,50 @@ class FirebaseService {
   }
 
   /**
-   * Fetch a specific section for a class
+   * Fetch a specific section for a class. Returns null when it is missing or could not be read.
    */
   async getClassSection<T>(classId: string, sectionKey: string): Promise<T | null> {
-    if (!this.isConfigured()) return null;
-    await this.ensureInitialized();
-    if (this.backendType === 'none') return null;
+    return (await this.readClassSection<T>(classId, sectionKey)).data;
+  }
 
+  /**
+   * Reads a class section, telling "not in the cloud" (ok, data null) apart from
+   * "could not be read" (not ok), so callers never treat a failed read as empty data.
+   */
+  async readClassSection<T>(classId: string, sectionKey: string): Promise<{ ok: boolean; data: T | null }> {
+    if (!this.isConfigured()) return { ok: false, data: null };
+    await this.ensureInitialized();
+    if (this.backendType === 'none') return { ok: false, data: null };
+
+    // Canonical document first, then the legacy raw-key document if there is one
     const canonicalKey = normalizeSectionKey(sectionKey);
+    const candidateKeys = canonicalKey === sectionKey ? [canonicalKey] : [canonicalKey, sectionKey];
 
     try {
-      if (this.backendType === 'firestore' && this.firestoreDb) {
-        // @ts-ignore
-        const firestore = await import(/* @vite-ignore */ 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js');
-        // Try canonical key first
-        let docRef = firestore.doc(this.firestoreDb, 'classes', classId, 'sections', canonicalKey);
-        let snapshot = await firestore.getDoc(docRef);
-        if (snapshot.exists()) {
-          const val = snapshot.data();
-          this.lastSyncTime = Date.now();
-          return sanitizeSectionData<T>(canonicalKey, val?.data);
+      for (const key of candidateKeys) {
+        let payload: any = null;
+        if (this.backendType === 'firestore' && this.firestoreDb) {
+          // @ts-ignore
+          const firestore = await import(/* @vite-ignore */ 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js');
+          const snapshot = await firestore.getDoc(firestore.doc(this.firestoreDb, 'classes', classId, 'sections', key));
+          if (snapshot.exists()) payload = snapshot.data();
+        } else if (this.backendType === 'rtdb' && this.rtdbInstance) {
+          // @ts-ignore
+          const rtdb = await import(/* @vite-ignore */ 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js');
+          const snapshot = await rtdb.get(rtdb.ref(this.rtdbInstance, `classes/${classId}/sections/${key}`));
+          if (snapshot.exists()) payload = snapshot.val();
         }
 
-        // Fallback to raw key if different
-        if (canonicalKey !== sectionKey) {
-          docRef = firestore.doc(this.firestoreDb, 'classes', classId, 'sections', sectionKey);
-          snapshot = await firestore.getDoc(docRef);
-          if (snapshot.exists()) {
-            const val = snapshot.data();
-            this.lastSyncTime = Date.now();
-            return sanitizeSectionData<T>(sectionKey, val?.data);
-          }
-        }
-        return sanitizeSectionData<T>(canonicalKey, null);
-      }
-
-      if (this.backendType === 'rtdb' && this.rtdbInstance) {
-        // @ts-ignore
-        const rtdb = await import(/* @vite-ignore */ 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js');
-        const ref = rtdb.ref(this.rtdbInstance, `classes/${classId}/sections/${canonicalKey}`);
-        const snap = await rtdb.get(ref);
-        if (snap.exists()) {
-          const val = snap.val();
+        if (payload) {
           this.lastSyncTime = Date.now();
-          return sanitizeSectionData<T>(canonicalKey, val?.data);
+          return { ok: true, data: sanitizeSectionData<T>(canonicalKey, payload.data) ?? null };
         }
-        return sanitizeSectionData<T>(canonicalKey, null);
       }
+      return { ok: true, data: null };
     } catch (err) {
       console.warn(`Failed to fetch cloud section [${classId}/${canonicalKey}]:`, err);
+      return { ok: false, data: null };
     }
-    return sanitizeSectionData<T>(canonicalKey, null);
   }
 
   /**
@@ -700,6 +733,9 @@ class FirebaseService {
                 const docId = change.doc.id;
                 const dataObj = change.doc.data();
 
+                // Legacy raw-key copies are never updated; applying them would undo newer edits
+                if (normalizeSectionKey(docId) !== docId) return;
+
                 // Only ignore if the change was published by THIS exact browser tab
                 if (dataObj.clientId && this.clientId && dataObj.clientId === this.clientId) {
                   return;
@@ -737,6 +773,9 @@ class FirebaseService {
           const docId = snapshot.key;
           const dataObj = snapshot.val();
           if (!dataObj) return;
+
+          // Legacy raw-key copies are never updated; applying them would undo newer edits
+          if (normalizeSectionKey(docId) !== docId) return;
 
           // Only ignore if the change was published by THIS exact browser tab
           if (dataObj.clientId && this.clientId && dataObj.clientId === this.clientId) {
